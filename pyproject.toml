@@ -1,0 +1,11 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "satsio"
+version = "0.1.0"
+description = "Client for the Satsio external trading API"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
