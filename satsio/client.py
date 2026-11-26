@@ -421,8 +421,7 @@ class Client:
         q = {"symbol": _need_symbol(symbol)}
         if limit:
             q["limit"] = str(limit)
-        # Public market streams are outside the external API, at /sse.
-        return self._stream(OrderBook, "/sse/depth", q, "", False, timeout)
+        return self._stream(OrderBook, _BASE_PATH + "/stream/depth", q, "", False, timeout)
 
     # ---- plumbing ----
 
@@ -459,7 +458,7 @@ class Client:
         timeout: float | None,
     ) -> Any:
         """Build, sign and send a request to path under the API root (e.g.
-        "/ext/time" or "/sse/depth"). Returns the response, 2xx or not; the
+        "/ext/time" or "/ext/stream/depth"). Returns the response, 2xx or not; the
         caller must close it."""
         if signed and not self._key:
             raise NoAPIKeyError()

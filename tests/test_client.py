@@ -451,7 +451,7 @@ class StreamTest(Base):
     # then whole books (limited and sorted) as the engine publishes them.
     def test_stream_depth(self):
         def h(r: Req):
-            self.assertEqual(r.uri, "/api/v1/sse/depth?limit=5&symbol=BTC_USDT")
+            self.assertEqual(r.uri, P + "/stream/depth?limit=5&symbol=BTC_USDT")
             self.assertIsNone(r.headers.get("X-SIGNATURE"), "public stream was signed")
             return 200, sse(
                 ": connected\n\n"
