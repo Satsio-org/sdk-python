@@ -7,7 +7,7 @@ live order, balance and order book streams.
 The full API reference is at `https://api.satsio.com/api/v1/ext/docs`.
 
 ```bash
-pip install git+https://github.com/Satsio-org/sdk-python   # not on PyPI yet
+pip install satsio
 ```
 
 Python 3.11 or newer. No dependencies: it uses only the standard library.
@@ -191,3 +191,5 @@ python -m unittest discover -s tests
 
 The tests run against local fake servers that check signatures the way the
 API does.
+
+To release a new version, see [RELEASING.md](RELEASING.md).
