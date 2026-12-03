@@ -11,18 +11,7 @@ export SATSIO_SECRET=...
 python examples/<name>.py [flags]
 ```
 
-`SATSIO_URL` defaults to `https://api.satsio.com/api/v1`. For stage, which is
-behind Cloudflare Access, also set the Access cookie. Quote it, because the
-shell stops at `;`:
-
-```bash
-export SATSIO_URL=https://api.abtas.store/api/v1
-export SATSIO_CF_AUTH='CF_Authorization=eyJ...'   # or the whole Cookie header from the browser
-# or, for a service token: CF_ACCESS_CLIENT_ID=... CF_ACCESS_CLIENT_SECRET=...
-```
-
-Only `CF_Authorization` is taken from a pasted Cookie header. Other cookies,
-such as a website login, are never sent.
+`SATSIO_URL` defaults to `https://api.satsio.com/api/v1`.
 
 | Example | Shows | Key permission | Moves funds? |
 |---|---|---|---|

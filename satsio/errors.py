@@ -70,7 +70,7 @@ class APIError(SatsioError):
         # GET /klines errors look like {"s":"error","errmsg":"..."}.
         message = parsed.get("message") or parsed.get("errmsg") or ""
         if not message and not code:
-            message = body.decode("utf-8", "replace").strip()  # not our JSON, e.g. from a proxy
+            message = body.decode("utf-8", "replace").strip()  # not our JSON, e.g. a gateway error page
         retry_after = None
         ra = headers.get("Retry-After") if headers is not None else None
         if ra is not None and ra.strip().isdigit():

@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import http.client
+import importlib.metadata
 import json
 import socket
 import time
@@ -42,6 +43,14 @@ DEFAULT_URL = "https://api.satsio.com/api/v1"
 """The Satsio API root to pass to Client."""
 
 _BASE_PATH = "/ext"  # the external API, under the API root
+
+try:
+    _VERSION = importlib.metadata.version("satsio")
+except importlib.metadata.PackageNotFoundError:  # run from a source checkout
+    _VERSION = "dev"
+# Sent on every request unless headers sets its own. urllib's default,
+# Python-urllib/3.x, is refused by the API's edge with a 403 (error 1010).
+_USER_AGENT = f"satsio-python/{_VERSION}"
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _NO_SYMBOL = "satsio: symbol is required, e.g. BTC_USDT"
 _NO_ORDER_ID = "satsio: order ID is required"
@@ -66,9 +75,8 @@ class Client:
     base_url is the API root, normally DEFAULT_URL; the client calls the
     external API under it, at base_url + "/ext".
 
-    headers are added to every request, e.g. credentials for a proxy in front
-    of the API such as Cloudflare Access ("CF-Access-Client-Id", or "Cookie"
-    with "CF_Authorization=..."). They cannot replace the signing headers.
+    headers are added to every request. They cannot replace the signing
+    headers.
 
     recv_window is how old, in seconds, a signed request may be when it
     reaches the server (X-RECV-WINDOW). None means the server default, 5 s;
@@ -93,6 +101,8 @@ class Client:
             raise ValueError(f"satsio: base URL must be like {DEFAULT_URL}, got {base_url!r}")
         if recv_window is not None and not 0.001 <= recv_window <= 60:
             raise ValueError(f"satsio: recv_window must be 0.001 to 60 seconds, got {recv_window}")
+        if not timeout > 0:
+            raise ValueError(f"satsio: timeout must be more than 0 seconds, got {timeout}")
         if bool(api_key) != bool(api_secret):
             raise ValueError("satsio: api_key and api_secret must both be set")
         self._origin = f"{u.scheme}://{u.netloc}"
@@ -183,8 +193,8 @@ class Client:
         return decode(list[Balance], self._do("GET", "/account/balances", signed=True).get("data"))
 
     def balance(self, asset: str) -> Balance:
-        """One asset's balance, e.g. "BTC". An asset the account has never held
-        raises a 404 APIError."""
+        """One asset's balance, e.g. "BTC". An asset the account does not
+        hold raises an APIError; balances() lists every asset it holds."""
         if not asset:
             raise ValueError("satsio: asset is required, e.g. BTC")
         return decode(Balance, self._do("GET", "/account/balances/" + _seg(asset), signed=True).get("data"))
@@ -246,7 +256,9 @@ class Client:
         return int(self._do("DELETE", "/orders/all", signed=True).get("orders_cancelled", 0))
 
     def order(self, symbol: str, order_id: int) -> Order:
-        """One order, open or closed."""
+        """One order by ID. An open order is always found. A closed one may
+        raise a 404 APIError: to look up filled and cancelled orders, use
+        order_history()."""
         q = {"symbol": _need_symbol(symbol)}
         return decode(Order, self._do("GET", f"/orders/{_need_id(order_id)}", q, signed=True))
 
@@ -396,7 +408,9 @@ class Client:
     def stream_orders(self, symbol: str, *, timeout: float | None = 90.0) -> Stream[Order]:
         """Updates to the caller's orders in one market: new, filled, partly
         filled and cancelled. Each event is an Order with created_at and
-        post_only unset; type is "" if the engine did not send it.
+        post_only unset; type is "" if the server did not send it. In events,
+        total is the quote amount filled so far, not the order's value as in
+        REST replies.
 
         timeout is the most seconds to wait for any data. The server sends a
         keepalive every 30 s, so a longer silence means the connection is
@@ -405,8 +419,10 @@ class Client:
         return self._stream(Order, _BASE_PATH + "/stream/orders", q, "order", True, timeout)
 
     def stream_balances(self, *, timeout: float | None = 90.0) -> Stream[BalanceUpdate]:
-        """Changes to the caller's spot balances. See stream_orders for
-        timeout."""
+        """Changes to the caller's spot balances from trades, deposits and
+        withdrawals. Placing or cancelling an order sends no event, though it
+        moves funds between available and frozen: read balances() for that.
+        See stream_orders for timeout."""
         return self._stream(BalanceUpdate, _BASE_PATH + "/stream/balances", None, "balance", True, timeout)
 
     def stream_depth(self, symbol: str, limit: int = 0, *, timeout: float | None = 90.0) -> Stream[OrderBook]:
@@ -466,7 +482,7 @@ class Client:
         uri = self._path + path + (f"?{qs}" if qs else "")
         # Encode once: the signed bytes must be the sent bytes.
         raw = None if body is None else json.dumps(body, separators=(",", ":")).encode()
-        headers = {**self._headers, "Accept": "application/json"}
+        headers = {"User-Agent": _USER_AGENT, **self._headers, "Accept": "application/json"}
         if raw is not None:
             headers["Content-Type"] = "application/json"
         if signed:
@@ -478,9 +494,15 @@ class Client:
                 headers["X-RECV-WINDOW"] = str(round(self._recv_window * 1000))
         req = urllib.request.Request(self._origin + uri, data=raw, headers=headers, method=method)
         try:
+            # A signed request is not followed to another URL: its signing
+            # headers would go along, and its signature only fits this URL.
+            if signed:
+                return _no_redirect.open(req, timeout=timeout)
             return urllib.request.urlopen(req, timeout=timeout)
         except urllib.error.HTTPError as e:
             return e  # a non-2xx reply; the caller reads its body
+        except _Redirected as e:
+            raise SatsioError(f"satsio: {method} {path}: unexpected redirect (HTTP {e.code}) to {e.host}") from None
         except (OSError, http.client.HTTPException) as e:
             raise SatsioError(f"satsio: {method} {path}: {e}") from e
 
@@ -500,6 +522,8 @@ class Client:
     def _stream(
         self, tp: type[T], path: str, q: dict[str, str] | None, key: str, signed: bool, timeout: float | None
     ) -> Stream[T]:
+        if timeout is not None and not timeout > 0:
+            raise ValueError(f"satsio: stream timeout must be more than 0 seconds or None, got {timeout}")
         resp = self._send("GET", path, q, None, signed, timeout)
         status = resp.getcode()
         if status != 200:
@@ -583,12 +607,25 @@ class Stream(Generic[T]):
         self.close()
 
 
+class _Redirected(Exception):
+    def __init__(self, code: int, host: str | None) -> None:
+        self.code, self.host = code, host
+
+
+class _RefuseRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        fp.close()
+        raise _Redirected(code, urlsplit(newurl).hostname)
+
+
+_no_redirect = urllib.request.build_opener(_RefuseRedirect)
+
+
 def _html_error(method: str, path: str, resp: Any) -> SatsioError:
-    """A login or block page from a proxy in front of the API, e.g.
-    Cloudflare Access after a redirect."""
+    """An HTML page where JSON was expected, e.g. from a wrong base URL."""
     return SatsioError(
         f"satsio: {method} {path}: got an HTML page, not JSON (HTTP {resp.getcode()} from "
-        f"{urlsplit(resp.geturl()).hostname}); a proxy such as Cloudflare Access may need credentials, see headers"
+        f"{urlsplit(resp.geturl()).hostname}); check the base URL"
     )
 
 

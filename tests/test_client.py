@@ -159,12 +159,27 @@ class ClientTest(Base):
         c._do("GET", "/account/balances", signed=True)
         self.assertLess(abs(seen[0] - (int(time.time() * 1000) + skew_ms)), 1000)
 
+    def test_user_agent(self):
+        # urllib's own User-Agent (Python-urllib/3.x) is refused by the API's edge.
+        seen = []
+
+        def h(r: Req):
+            seen.append(r.headers.get("User-Agent"))
+            return 200, '{"server_time":1}', None
+
+        self.client(h).server_time()
+        self.client(h, headers={"user-agent": "my-bot/1"}).server_time()
+        self.assertRegex(seen[0], r"^satsio-python/")
+        self.assertEqual(seen[1], "my-bot/1")
+
     def test_constructor_validates(self):
         for url, kw in [
             ("api.satsio.com/api/v1", {}),
             ("ftp://api.satsio.com/api/v1", {}),
             (satsio.DEFAULT_URL, {"recv_window": 61}),
             (satsio.DEFAULT_URL, {"api_key": "k"}),
+            (satsio.DEFAULT_URL, {"timeout": 0}),
+            (satsio.DEFAULT_URL, {"timeout": -1}),
         ]:
             with self.subTest(url=url, kw=kw), self.assertRaises(ValueError):
                 satsio.Client(url, **kw)
@@ -172,13 +187,33 @@ class ClientTest(Base):
 
     def test_headers_cannot_replace_signature(self):
         def h(r: Req):
-            self.assertEqual(r.headers.get("Cookie"), "CF_Authorization=tok")
+            self.assertEqual(r.headers.get("Cookie"), "session=tok")
             self.assertEqual(r.headers.get("X-Extra"), "1")
             self.assertTrue(r.verified(), "signature header was replaced")
             return 200, "{}", None
 
-        c = self.client(h, headers={"Cookie": "CF_Authorization=tok", "X-Extra": "1", "x-signature": "bad"})
+        c = self.client(h, headers={"Cookie": "session=tok", "X-Extra": "1", "x-signature": "bad"})
         c._do("GET", "/account/balances", signed=True)
+
+    def test_signed_request_is_not_redirected(self):
+        hits = []
+
+        def h(r: Req):
+            hits.append(r.uri)
+            if r.uri.startswith(P + "/time"):
+                return 302, "", {"Location": P + "/elsewhere"}
+            return 302, "", {"Location": "http://127.0.0.1:1/elsewhere"}
+
+        c = self.client(h)
+        with self.assertRaisesRegex(satsio.SatsioError, r"unexpected redirect \(HTTP 302\) to 127\.0\.0\.1"):
+            c.balances()
+        self.assertEqual(hits, [P + "/account/balances"])
+
+    def test_bad_stream_timeout(self):
+        c = self.client(lambda r: self.fail("request sent"))
+        for timeout in (0, -1):
+            with self.subTest(timeout=timeout), self.assertRaises(ValueError):
+                c.stream_balances(timeout=timeout)
 
     def test_html_reply(self):
         c = self.client(lambda r: (200, "<!DOCTYPE html><html>Sign in</html>", None))

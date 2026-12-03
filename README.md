@@ -71,6 +71,10 @@ REST calls time out after `timeout` seconds (default 10), set on `Client`.
 Filters on list methods are keyword arguments; times are a `datetime` or Unix
 seconds (`start`, `end`).
 
+`order` finds an open order by its ID. A filled or cancelled order may raise a
+404, so look those up with `order_history`. `balance` raises an `APIError` for
+an asset the account does not hold; `balances` lists every asset it holds.
+
 ## Signing
 
 The SDK signs every private request for you. The server rejects a request
@@ -82,19 +86,6 @@ whose timestamp is more than 5 s old or more than 1 s in the future.
   (seconds, at most 60).
 
 To sign requests yourself, `satsio.sign` builds the `X-SIGNATURE` value.
-
-## Behind a proxy
-
-`headers` are added to every request. Use them for a proxy that needs
-credentials, such as Cloudflare Access on a test server:
-
-```python
-c = satsio.Client(url, api_key=key, api_secret=secret,
-                  headers={"CF-Access-Client-Id": cf_id, "CF-Access-Client-Secret": cf_secret})
-```
-
-If such a proxy answers with its login page, calls fail with "got an HTML
-page, not JSON".
 
 ## Errors
 
@@ -157,6 +148,14 @@ The server ends a stream within 30 s of its key being changed or deleted, and
 when it restarts. The SDK does not reconnect for you. After you reconnect,
 read the REST API for anything you missed.
 
+`stream_balances` sends an event when a trade, deposit or withdrawal changes
+a balance. Placing or cancelling an order sends none, though it moves funds
+between `available` and `frozen`: read `balances` for that.
+
+In `stream_orders` events, `total` is the quote amount filled so far. In REST
+replies it is the order's value: price × amount, or for a market order what
+it has spent.
+
 A broken connection raises `SatsioError`. The server sends a keepalive every
 30 s, so a stream raises if nothing arrives for `timeout` seconds (default
 90; `None` waits forever). `close()` may be called from another thread to
@@ -190,6 +189,5 @@ market's `last_price` is `None` until the market has traded.
 python -m unittest discover -s tests
 ```
 
-The tests run against fake servers that check signatures the same way the
-backend does (`backend/internal/delivery/http/middleware/apikey.go`). Their
-reply bodies are the same as the Go SDK's tests.
+The tests run against local fake servers that check signatures the way the
+API does.

@@ -189,7 +189,9 @@ class Order:
     amount: Decimal | None = None
     filled_amount: Decimal = Decimal(0)
     price: Decimal | None = None
-    total: Decimal | None = None  # in the quote asset
+    # In the quote asset: price × amount, or for a market order what it has
+    # spent. In stream_orders events, the quote amount filled so far.
+    total: Decimal | None = None
     post_only: bool = False
     created_at: datetime | None = None
 
