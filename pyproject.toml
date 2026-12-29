@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "satsio"
-version = "0.1.2"
+version = "0.2.0"
 description = "Client for the Satsio external trading API"
 readme = "README.md"
 license = "MIT"

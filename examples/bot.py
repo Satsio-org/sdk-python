@@ -49,10 +49,11 @@ def main() -> None:
         stream.close()
 
 
-def watch(stream: satsio.Stream[satsio.Order]) -> None:
+def watch(stream: satsio.Stream[satsio.StreamEvent[satsio.Order]]) -> None:
     try:
-        for o in stream:
-            log.info("stream: order %d %s, filled %s", o.order_id, o.status, o.filled_amount)
+        for ev in stream:  # first the open orders, then one order per change
+            for o in ev.items:
+                log.info("stream: order %d %s, filled %s", o.order_id, o.status, o.filled_amount)
     except satsio.SatsioError as e:
         log.info("stream: %s", e)
 

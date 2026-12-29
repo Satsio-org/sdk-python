@@ -71,9 +71,13 @@ REST calls time out after `timeout` seconds (default 10), set on `Client`.
 Filters on list methods are keyword arguments; times are a `datetime` or Unix
 seconds (`start`, `end`).
 
-`order` finds an open order by its ID. A filled or cancelled order may raise a
-404, so look those up with `order_history`. `balance` raises an `APIError` for
-an asset the account does not hold; `balances` lists every asset it holds.
+`order` finds an open or closed order by its ID, and raises
+`CODE_ORDER_NOT_FOUND` if the account has no such order. `balance` raises a 404
+`APIError` for an unknown asset. `balances(satsio.SPOT)` or
+`balances(satsio.FUNDING)` reads only that wallet; the other one is then `None`.
+
+For a limit order, `quote_amount` is price × amount; for a market order it is
+`None`. `filled_quote_amount` is what has been filled so far, before fees.
 
 ## Signing
 
@@ -103,14 +107,25 @@ except satsio.APIError as e:
         time.sleep(e.retry_after or 1)
 ```
 
+The codes have names, such as `CODE_INVALID_REQUEST`, `CODE_MARKET_NOT_FOUND`
+and `CODE_RATE_LIMITED`; see [`errors.py`](satsio/errors.py). On
+`CODE_RATE_LIMIT_UNAVAILABLE` and `CODE_WITHDRAW_LIMIT_UNAVAILABLE` (both 503),
+try again later.
+
 The SDK does not retry anything itself, because only you know when a retry is
 safe:
 
 - **Orders:** `place_order` has no client order ID yet. After a timeout, check
   `open_orders` before you send the order again, or you may place it twice.
 - **Withdrawals:** `withdraw` needs a `client_withdraw_id` you choose. After a
-  timeout, resend with the **same** ID. If the first request went through,
-  the second is refused (`is_duplicate_withdraw`), so it never pays out twice.
+  timeout or a lost reply, check `withdraw_history` first. If you resend, use
+  the **same** ID, so the server refuses a duplicate (`is_duplicate_withdraw`).
+  A new ID can pay out twice.
+- **Used IDs:** an ID is used up for 24 hours once the request reaches the
+  withdrawal service, even if the withdrawal is then refused or fails. So
+  `is_duplicate_withdraw` does not prove that the first one was paid. A
+  request refused earlier (bad request, amount limits, restricted account,
+  daily limit) leaves the ID unused.
 - **Fee changes:** if the fee changed since `estimate_withdraw`, the server
   refuses with `CODE_WITHDRAW_FEE_CHANGED`, and `e.details` holds the new fee.
   Estimate again, then retry with a **new** `client_withdraw_id`. The server
@@ -118,13 +133,11 @@ safe:
 
 ## Withdrawals
 
-`estimate_withdraw` and `withdraw` take the asset's UUID, not its ticker. Get
-it from `balances`:
+`deposit_address`, `estimate_withdraw` and `withdraw` take the asset's ticker:
 
 ```python
-usdt = next(b for b in c.balances() if b.asset == "USDT")
-est = c.estimate_withdraw(usdt.asset_id, "TRON", amount)
-res = c.withdraw(asset_id=usdt.asset_id, network="TRON", to_address=to, amount=amount,
+est = c.estimate_withdraw("USDT", "TRON", amount)
+res = c.withdraw(asset="USDT", network="TRON", to_address=to, amount=amount,
                  expected_fee=est.fee, client_withdraw_id="payout-2026-11-16-001")
 ```
 
@@ -133,28 +146,39 @@ res = c.withdraw(asset_id=usdt.asset_id, network="TRON", to_address=to, amount=a
 `open_orders`, `order_history`, `my_trades`, `deposit_history` and
 `withdraw_history` return a `Page` with `items`, `page`, `total_count` and
 `total_pages`. Pages start at 1 (`page=0` also means the first page). A page
-holds at most 100 items.
+holds 50 items unless you set `limit`, and at most 100. `start` and `end` are
+each optional: `start` alone means everything since then.
 
 ## Streams
 
 ```python
-with c.stream_orders("BTC_USDT") as s:   # or c.stream_balances()
-    for o in s:
-        log.info("order %d is %s", o.order_id, o.status)
+orders = {}
+with c.stream_orders() as s:   # every market; or c.stream_orders("BTC_USDT")
+    for ev in s:
+        if ev.is_snapshot:     # the current state: replaces everything you have
+            orders.clear()
+        for o in ev.items:     # every open order, or the one that changed
+            orders[o.order_id] = o
 # The loop ended without an error: the server ended the stream. Reconnect.
 ```
 
-The server ends a stream within 30 s of its key being changed or deleted, and
-when it restarts. The SDK does not reconnect for you. After you reconnect,
-read the REST API for anything you missed.
+Each event is a `StreamEvent` with `is_snapshot` and `items`. The first one on
+every connection is a snapshot. After that, each event is an update with one
+item: replace your copy of it. A change made while you connect can be in the
+snapshot and come again as an update.
 
-`stream_balances` sends an event when a trade, deposit or withdrawal changes
-a balance. Placing or cancelling an order sends none, though it moves funds
-between `available` and `frozen`: read `balances` for that.
+- `stream_orders` sends the open orders, then an `Order` each time one is
+  placed, filled or closed. `FILLED` and `CANCELED` mean it is closed.
+- `stream_balances` sends a `SpotBalance` for every asset, then one each time a
+  balance changes, including when an order freezes or frees funds.
 
-In `stream_orders` events, `total` is the quote amount filled so far. In REST
-replies it is the order's value: price × amount, or for a market order what
-it has spent.
+The server ends a stream whose client falls behind, within 30 s of its key
+being deleted or losing `read`, and when it restarts. The SDK does not
+reconnect for you. The snapshot after a reconnect covers anything you missed,
+so you don't need to read the REST API.
+
+Each server allows 20 order and balance streams per user, and 100 order book
+streams per IP. Over that, opening one raises `CODE_RATE_LIMITED`.
 
 A broken connection raises `SatsioError`. The server sends a keepalive every
 30 s, so a stream raises if nothing arrives for `timeout` seconds (default
@@ -175,13 +199,35 @@ with c.stream_depth("BTC_USDT", 20) as s:
             log.info("bid %s ask %s", book.bids[0].price, book.asks[0].price)
 ```
 
-Updates come at most about every 100 ms. Unlike `depth`, the stream's
-`OrderBook` has no `sequence`.
+Updates come at most about every 100 ms. Compare `sequence` only within one
+connection: it can be lower after a reconnect.
 
 ## Values that may be missing
 
 Some decimal fields are `None` when the API has no value. For example, a
 market's `last_price` is `None` until the market has traded.
+
+## Upgrading from 0.1
+
+0.2.0 follows the API's new formats and breaks these calls:
+
+| 0.1 | 0.2 |
+|---|---|
+| `tickers()` returns a dict by symbol | a list sorted by symbol |
+| `klines(..., countback=)` | `klines(..., limit=)`; no `2D` or `3D` |
+| `Ticker.last_side` is `""` before the first trade | `None` |
+| `Order.total` | `quote_amount` and `filled_quote_amount` |
+| `Trade.filled_amount`, `total`, `total_after_fee` | `amount`, `quote_amount`, `quote_amount_after_fee` |
+| `deposit_address(network)` | `deposit_address(asset, network)` |
+| `estimate_withdraw(asset_id, ...)`, `withdraw(asset_id=...)` | the ticker: `estimate_withdraw(asset, ...)`, `withdraw(asset=...)` |
+| `Deposit.created_at` and `Withdrawal.created_at` are strings | `datetime` |
+| `stream_orders` yields `Order`, `stream_balances` yields `BalanceUpdate` | `StreamEvent` of `Order` or `SpotBalance` |
+| `Withdrawal.error` | removed |
+| `CODE_STREAM_SYMBOL_INVALID` | `CODE_INVALID_REQUEST` |
+| `STATUS_PENDING_CANCEL`, `STOP_LIMIT`, `STOP_MARKET` | removed |
+
+`start` without `end` on `open_orders`, `order_history` and `my_trades` no
+longer stops after 24 hours, and lists return 50 items by default.
 
 ## Development
 

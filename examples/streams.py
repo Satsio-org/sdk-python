@@ -1,5 +1,5 @@
-"""Follow the key's order updates in one market and its balance changes,
-reconnecting whenever a stream ends. The key needs read.
+"""Keep live copies of the key's open orders and spot balances, reconnecting
+whenever a stream ends. The key needs read.
 
     SATSIO_KEY=... SATSIO_SECRET=... python examples/streams.py --symbol BTC_USDT
 
@@ -20,28 +20,43 @@ T = TypeVar("T")
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--symbol", default="BTC_USDT", help="market whose orders to follow")
+    ap.add_argument("--symbol", default="", help="market whose orders to follow; default every market")
     symbol = ap.parse_args().symbol
 
     c = client()
     c.sync_time()
 
-    def order(o: satsio.Order) -> None:
-        log.info("order %d %s %s: %s of %s filled", o.order_id, o.side, o.status, o.filled_amount, o.amount)
+    # A snapshot replaces everything we have, so nothing is missed after a
+    # reconnect. An update replaces one entry; a repeated one does no harm.
+    orders: dict[int, satsio.Order] = {}
+    balances: dict[str, satsio.SpotBalance] = {}
 
-    def orders_resync() -> None:  # after (re)connecting, read what may have changed while away
-        log.info("orders: %d open", c.open_orders(symbol=symbol).total_count)
+    def on_orders(ev: satsio.StreamEvent[satsio.Order]) -> None:
+        if ev.is_snapshot:
+            orders.clear()
+        for o in ev.items:
+            if o.status in (satsio.STATUS_FILLED, satsio.STATUS_CANCELED):
+                orders.pop(o.order_id, None)
+            else:
+                orders[o.order_id] = o
+            log.info("order %d %s %s: %s of %s filled", o.order_id, o.side, o.status, o.filled_amount, o.amount)
+        log.info("orders: %d open", len(orders))
 
-    def balance(b: satsio.BalanceUpdate) -> None:
-        log.info("balance %s: available %s, frozen %s", b.asset, b.available, b.frozen)
-
-    def balances_resync() -> None:
-        log.info("balances: %d assets", len(c.balances()))
+    def on_balances(ev: satsio.StreamEvent[satsio.SpotBalance]) -> None:
+        if ev.is_snapshot:
+            balances.clear()
+        for b in ev.items:
+            balances[b.asset] = b
+        if ev.is_snapshot:
+            log.info("balances: %d assets", len(balances))
+        else:
+            for b in ev.items:
+                log.info("balance %s: available %s, frozen %s", b.asset, b.spot.available, b.spot.frozen)
 
     # Daemon threads end with the program, so Ctrl-C needs no cleanup.
     for args in [
-        ("orders", lambda: c.stream_orders(symbol), order, orders_resync),
-        ("balances", c.stream_balances, balance, balances_resync),
+        ("orders", lambda: c.stream_orders(symbol), on_orders),
+        ("balances", c.stream_balances, on_balances),
     ]:
         threading.Thread(target=follow, args=args, daemon=True).start()
     try:
@@ -51,18 +66,16 @@ def main() -> None:
         pass
 
 
-def follow(name: str, open_: Callable[[], satsio.Stream[T]], handle: Callable[[T], None],
-           resync: Callable[[], None]) -> None:
-    """Keep one stream open. The server ends streams on restarts and within
-    30 s of the key changing, so ending is normal: wait a little (longer
-    after each failure) and open it again."""
+def follow(name: str, open_: Callable[[], satsio.Stream[T]], handle: Callable[[T], None]) -> None:
+    """Keep one stream open. The server ends streams on restarts, when the
+    client falls behind and when the key loses access, so ending is normal:
+    wait a little (longer after each failure) and open it again."""
     backoff = 1.0
     while True:
         try:
             with open_() as s:
                 log.info("%s: connected", name)
                 backoff = 1.0
-                resync()
                 for ev in s:
                     handle(ev)
         except satsio.SatsioError as e:

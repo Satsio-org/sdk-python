@@ -24,14 +24,14 @@ def main() -> None:
         log.info("%-6s funding %s | spot available %s, frozen %s (in orders), total %s",
                  b.asset, b.funding.balance, b.spot.available, b.spot.frozen, b.spot.total)
 
-    # One asset. An asset never held is a 404, not a zero balance.
+    # One asset. An unknown asset is a 404.
     try:
         b = c.balance(asset)
-        log.info("%s spot available %s (asset ID %s)", b.asset, b.spot.available, b.asset_id)
+        log.info("%s spot available %s", b.asset, b.spot.available)
     except satsio.APIError as e:
         if e.status_code != 404:
             raise
-        log.info("no %s balance", asset)
+        log.info("%s is not a known asset", asset)
 
     # Fee rates are fractions: 0.001 is 0.1%. Negative means a rebate.
     for f in c.fees():  # no symbol = every market

@@ -53,7 +53,7 @@ def main() -> None:
     # Fills from the last 7 days, first page.
     trades = retry(lambda: c.my_trades(symbol=symbol, start=datetime.now(timezone.utc) - timedelta(days=7)))
     for t in trades.items:
-        log.info("fill %d (order %d) %s %s at %s, fee %s", t.trade_id, t.order_id, t.side, t.filled_amount, t.price, t.fee)
+        log.info("fill %d (order %d) %s %s at %s, fee %s", t.trade_id, t.order_id, t.side, t.amount, t.price, t.fee)
 
 
 def place_read_cancel(c: satsio.Client, symbol: str) -> None:

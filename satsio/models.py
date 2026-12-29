@@ -1,6 +1,6 @@
 """Types the API returns. Every price, amount and fee is a Decimal, never a
-float. A decimal the API may leave out (it sends "" or null, e.g. the last
-price of a market that has not traded) is None."""
+float. A value the API may not have (it sends null, e.g. the last price of a
+market that has not traded) is None."""
 
 from __future__ import annotations
 
@@ -20,25 +20,21 @@ Side = NewType("Side", str)
 BUY = Side("BUY")
 SELL = Side("SELL")
 
-# Order types. Stop types only appear on orders placed on the website.
+# Order types.
 LIMIT = "LIMIT"
 MARKET = "MARKET"
-STOP_LIMIT = "STOP-LIMIT"
-STOP_MARKET = "STOP-MARKET"
 
 # Order statuses.
 STATUS_NEW = "NEW"
 STATUS_PARTIALLY_FILLED = "PARTIALLY_FILLED"
-STATUS_PENDING_CANCEL = "PENDING_CANCEL"
 STATUS_FILLED = "FILLED"
 STATUS_CANCELED = "CANCELED"
 
+# Wallets, for the account_type of balances.
+FUNDING = "FUNDING"
+SPOT = "SPOT"
+
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
-
-
-def _json(name: str) -> Any:
-    """A field whose JSON key differs from its Python name."""
-    return field(default="", metadata={"json": name})
 
 
 @dataclass
@@ -73,7 +69,7 @@ class Ticker:
     quote: str = ""
     last_price: Decimal | None = None
     last_amount: Decimal | None = None
-    last_side: Side = Side("")  # taker side of the last trade; "" if none
+    last_side: Side | None = None  # taker side of the last trade
     change_24h: Decimal | None = None  # percent
     high_24h: Decimal | None = None
     low_24h: Decimal | None = None
@@ -107,6 +103,7 @@ class OrderBook:
 class PublicTrade:
     """A trade in a market."""
 
+    trade_id: int = 0
     price: Decimal = Decimal(0)
     amount: Decimal = Decimal(0)
     quote_amount: Decimal = Decimal(0)
@@ -146,13 +143,14 @@ class SpotWallet:
 @dataclass
 class Balance:
     """One asset's balance in the funding wallet (deposits and withdrawals)
-    and the spot wallet (trading)."""
+    and the spot wallet (trading). A wallet is None only when balances() was
+    asked for the other one."""
 
     asset: str = ""  # ticker, e.g. BTC
-    asset_id: str = ""  # UUID; pass it to estimate_withdraw and withdraw
+    asset_id: str = ""  # UUID; requests take the ticker instead
     balance_precision: int = 0
-    funding: FundingWallet = field(default_factory=FundingWallet, metadata={"json": "funding_wallet"})
-    spot: SpotWallet = field(default_factory=SpotWallet, metadata={"json": "spot_wallet"})
+    funding: FundingWallet | None = field(default=None, metadata={"json": "funding_wallet"})
+    spot: SpotWallet | None = field(default=None, metadata={"json": "spot_wallet"})
 
 
 @dataclass
@@ -177,21 +175,19 @@ class RateLimit:
 
 @dataclass
 class Order:
-    """One of the caller's orders. Which fields are set depends on the call:
-    created_at is None in cancel_order's reply, price is None for a market
-    order, and post_only is only set in place_order's reply."""
+    """One of the caller's orders. Every call and stream_orders return the
+    same fields. price and quote_amount are None for a market order."""
 
     order_id: int = 0
     symbol: str = ""
     side: Side = Side("")
-    type: str = ""
-    status: str = ""
+    type: str = ""  # LIMIT or MARKET
+    status: str = ""  # one of the STATUS_ values
     amount: Decimal | None = None
     filled_amount: Decimal = Decimal(0)
     price: Decimal | None = None
-    # In the quote asset: price × amount, or for a market order what it has
-    # spent. In stream_orders events, the quote amount filled so far.
-    total: Decimal | None = None
+    quote_amount: Decimal | None = None  # price × amount
+    filled_quote_amount: Decimal = Decimal(0)  # filled so far, before fees
     post_only: bool = False
     created_at: datetime | None = None
 
@@ -205,29 +201,29 @@ class Trade:
     symbol: str = ""
     side: Side = Side("")
     price: Decimal = Decimal(0)
-    filled_amount: Decimal = Decimal(0)
-    total: Decimal = Decimal(0)  # quote asset, before fee
+    amount: Decimal = Decimal(0)
+    quote_amount: Decimal = Decimal(0)  # price × amount, before the fee
     fee: Decimal = Decimal(0)  # quote asset
-    total_after_fee: Decimal = Decimal(0)  # buy: total + fee; sell: total − fee
+    quote_amount_after_fee: Decimal = Decimal(0)  # buy: quote_amount + fee; sell: quote_amount − fee
     created_at: datetime | None = None
 
 
 @dataclass
-class BalanceUpdate:
-    """A change to one asset's spot balance, from stream_balances."""
+class SpotBalance:
+    """One asset's balance in the spot wallet, from stream_balances."""
 
     asset: str = ""  # ticker, e.g. BTC
-    available: Decimal = Decimal(0)
-    frozen: Decimal = Decimal(0)
-    total: Decimal = Decimal(0)
+    spot: SpotWallet = field(default_factory=SpotWallet, metadata={"json": "spot_wallet"})
 
 
 @dataclass
 class DepositAddress:
-    """The caller's address for deposits on one network."""
+    """The caller's address for deposits of one asset on one network."""
 
-    address: str = ""
+    asset: str = ""
     network: str = ""
+    address: str = ""
+    memo: str | None = None  # None when the network needs none; else send it with the deposit
 
 
 @dataclass
@@ -241,9 +237,9 @@ class Deposit:
     from_address: str | None = None
     to_address: str | None = None
     tx_hash: str | None = None
-    status: str = ""  # upper case
+    status: str = ""  # PENDING or CONFIRMED
     amount: Decimal = Decimal(0)
-    created_at: str = ""  # as the blockchain service sends it
+    created_at: datetime | None = None
     explorer_url: str | None = None
 
 
@@ -259,10 +255,9 @@ class Withdrawal:
     fee: Decimal = Decimal(0)
     net_amount: Decimal = Decimal(0)  # what the address receives
     tx_hash: str | None = None
-    status: str = ""  # upper case
+    status: str = ""  # PENDING, SUCCESSFUL or FAILED
     memo: str | None = None
-    error: str | None = None
-    created_at: str = ""
+    created_at: datetime | None = None
     explorer_url: str | None = None
 
 
@@ -281,7 +276,7 @@ class WithdrawEstimate:
 class WithdrawResult:
     """The new withdrawal's id and first status."""
 
-    id: str = _json("trackId")  # Withdrawal.id in withdraw_history
+    id: str = ""  # Withdrawal.id in withdraw_history
     status: str = ""
 
 
@@ -297,6 +292,18 @@ class Page(Generic[T]):
     limit: int
     total_count: int
     total_pages: int
+
+
+@dataclass
+class StreamEvent(Generic[T]):
+    """One message of stream_orders or stream_balances.
+
+    A snapshot is the whole current state: drop what you have and keep only
+    its items. It comes first on every connection. Otherwise items holds the
+    one order or balance that changed: replace your copy of it."""
+
+    is_snapshot: bool
+    items: list[T]
 
 
 @cache
@@ -336,5 +343,7 @@ def decode(tp: Any, v: Any) -> Any:
     if tp is Side:
         return Side(str(v).upper())
     if tp is datetime:
+        if isinstance(v, int):  # Unix seconds, in klines
+            return _EPOCH + timedelta(seconds=v)
         return datetime.fromisoformat(v)
     return v
