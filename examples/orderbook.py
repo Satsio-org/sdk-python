@@ -49,7 +49,7 @@ def main() -> None:
                     backoff = 1.0
                     # Every event is the whole book, so there is nothing to merge
                     # and nothing to resync after a reconnect: the first event is
-                    # the current book.
+                    # the current book. Its sequence may be lower than before.
                     for book in s:
                         print_book(book, args.book)
                 log.info("stream ended; reconnecting")

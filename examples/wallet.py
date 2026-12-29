@@ -30,8 +30,8 @@ def main() -> None:
     c = client()
     c.sync_time()
 
-    addr = c.deposit_address(args.network)
-    log.info("deposit %s on %s to %s", args.asset, addr.network, addr.address)
+    addr = c.deposit_address(args.asset, args.network)
+    log.info("deposit %s on %s to %s (memo: %s)", addr.asset, addr.network, addr.address, addr.memo or "none needed")
 
     deposits = c.deposit_history(asset=args.asset, start=datetime.now(timezone.utc) - timedelta(days=30))
     for d in deposits.items:
@@ -44,10 +44,7 @@ def main() -> None:
         return
     amount = Decimal(args.amount)
 
-    # Withdrawals take the asset's UUID, which balances() gives next to its ticker.
-    asset_id = find_asset_id(c, args.asset)
-
-    est = c.estimate_withdraw(asset_id, args.network, amount, args.to or None)
+    est = c.estimate_withdraw(args.asset, args.network, amount, args.to or None)
     log.info("withdrawing %s %s costs %s; %s arrives", est.amount, est.asset, est.fee, est.net_amount)
 
     if not args.send:
@@ -55,43 +52,53 @@ def main() -> None:
         return
     if not args.to:
         raise SystemExit("--to is required")
-    res = withdraw(c, asset_id=asset_id, network=args.network, to_address=args.to, amount=amount,
+    res = withdraw(c, asset=args.asset, network=args.network, to_address=args.to, amount=amount,
                    memo=args.memo or None, expected_fee=est.fee)
     log.info("withdrawal %s: %s", res.id, res.status)
 
 
 def withdraw(c: satsio.Client, *, expected_fee: Decimal, **req) -> satsio.WithdrawResult:
     """Send a withdrawal and handle the cases a bot must get right:
-    - no reply (timeout): resend with the SAME ID. If the first one went
-      through, the server refuses the second (is_duplicate_withdraw) instead
-      of paying twice.
+    - no reply (timeout): look for it in withdraw_history. If it is not
+      there, resend with the SAME ID, so the server refuses it if the first
+      one got through (is_duplicate_withdraw). A new ID could pay twice.
     - fee changed since the estimate: the server has used up the ID, so
       estimate again and send with a NEW ID."""
     cid = new_id()
+    started = datetime.now(timezone.utc) - timedelta(minutes=1)  # allow for clock differences
     for attempt in range(1, 4):
         try:
             return c.withdraw(expected_fee=expected_fee, client_withdraw_id=cid, **req)
         except satsio.APIError as e:
             if satsio.is_duplicate_withdraw(e):
-                # An earlier attempt with this ID went through: find it by status.
-                raise SystemExit(f"withdrawal {cid} was already sent; see withdraw_history") from e
+                # An earlier attempt used the ID, but may have been refused after that.
+                if w := find_withdrawal(c, started, req):
+                    return satsio.WithdrawResult(w.id, w.status)
+                raise SystemExit(f"ID {cid} is used but no withdrawal is listed; check before sending again") from e
             if attempt == 3 or e.code != satsio.CODE_WITHDRAW_FEE_CHANGED:
-                raise  # refused: retrying won't help
+                raise
             log.info("fee changed (%s); estimating again", e.details)
-            est = c.estimate_withdraw(req["asset_id"], req["network"], req["amount"], req["to_address"])
+            est = c.estimate_withdraw(req["asset"], req["network"], req["amount"], req["to_address"])
             expected_fee, cid = est.fee, new_id()
         except satsio.SatsioError as e:
+            log.info("no reply (%s); checking withdraw_history", e)
+            if w := find_withdrawal(c, started, req):
+                return satsio.WithdrawResult(w.id, w.status)
             if attempt == 3:
                 raise
-            log.info("no reply (%s); resending with the same ID", e)
+            log.info("not listed; resending with the same ID")
     raise AssertionError("unreachable")
 
 
-def find_asset_id(c: satsio.Client, ticker: str) -> str:
-    for b in c.balances():
-        if b.asset == ticker:
-            return b.asset_id
-    raise SystemExit(f"no {ticker} balance to withdraw")
+def find_withdrawal(c: satsio.Client, since: datetime, req: dict) -> satsio.Withdrawal | None:
+    """The withdrawal made since then with the same address and amount. The
+    history does not show client_withdraw_id, so this assumes that nothing
+    else sends the same amount to the same address at the same time."""
+    recent = c.withdraw_history(asset=req["asset"], network=req["network"], start=since, limit=100)
+    for w in recent.items:
+        if w.to_address == req["to_address"] and w.amount == req["amount"]:
+            return w
+    return None
 
 
 def new_id() -> str:

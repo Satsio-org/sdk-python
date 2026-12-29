@@ -12,6 +12,7 @@ import socket
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Generic, TypeVar
@@ -20,7 +21,6 @@ from urllib.parse import quote, urlencode, urlsplit
 from .errors import APIError, NoAPIKeyError, SatsioError
 from .models import (
     Balance,
-    BalanceUpdate,
     Deposit,
     DepositAddress,
     FeeRate,
@@ -31,6 +31,8 @@ from .models import (
     Page,
     PublicTrade,
     RateLimit,
+    SpotBalance,
+    StreamEvent,
     Ticker,
     Trade,
     Withdrawal,
@@ -134,21 +136,22 @@ class Client:
 
     def markets(self) -> list[Market]:
         """All trading pairs, including disabled ones (is_active False)."""
-        return decode(list[Market], self._do("GET", "/markets"))
+        return decode(list[Market], self._do("GET", "/markets").get("data"))
 
     def market(self, symbol: str) -> Market:
         """One trading pair. Unlike markets(), the server leaves its price and
-        volume fields empty; use ticker() for those."""
+        volume fields None; use ticker() for those. A symbol that is not
+        listed raises an APIError with CODE_MARKET_NOT_FOUND, here and in the
+        other market data calls."""
         return decode(Market, self._do("GET", "/markets/" + _seg(_need_symbol(symbol))))
 
     def ticker(self, symbol: str) -> Ticker:
         """One market's ticker."""
-        v = self._do("GET", "/ticker", {"symbol": _need_symbol(symbol)})
-        return decode(Ticker, v.get("data"))
+        return decode(Ticker, self._do("GET", "/ticker", {"symbol": _need_symbol(symbol)}))
 
-    def tickers(self) -> dict[str, Ticker]:
-        """The ticker of every listed market, keyed by symbol."""
-        return decode(dict[str, Ticker], self._do("GET", "/ticker").get("data"))
+    def tickers(self) -> list[Ticker]:
+        """The ticker of every listed market, sorted by symbol."""
+        return decode(list[Ticker], self._do("GET", "/ticker").get("data"))
 
     def depth(self, symbol: str, limit: int = 0) -> OrderBook:
         """An order book snapshot with up to limit levels per side (1 to 500).
@@ -163,41 +166,34 @@ class Client:
         v = self._do("GET", "/trades/recent/" + _seg(_need_symbol(symbol)))
         return decode(list[PublicTrade], v.get("data"))
 
-    def klines(self, symbol: str, resolution: str, start: Time, end: Time, countback: int = 0) -> list[Kline]:
+    def klines(self, symbol: str, resolution: str, start: Time, end: Time, limit: int = 0) -> list[Kline]:
         """Candles, oldest first. No candles in the range gives [].
 
         resolution: minutes "1", "5", "15", "30", "60", "240", "720", or
-        "1D", "2D", "3D", "1W", "1M". The server reads anything else as "1".
-        start must be before end; second precision. countback, if set, is the
-        most candles to return, newest last."""
+        "1D" (or "D"), "1W". "1M" is accepted but has no candles. Anything
+        else raises an APIError with CODE_INVALID_REQUEST. start must be
+        before end; second precision. limit, if set, keeps only the last
+        limit candles of the range."""
         q = {"symbol": _need_symbol(symbol), "resolution": resolution, "from": _unix(start), "to": _unix(end)}
-        if countback > 0:
-            q["countback"] = str(countback)
-        # TradingView's format: one array per field.
-        v = self._do("GET", "/klines", q)
-        s = v.get("s")
-        if s == "no_data":
-            return []
-        ts = v.get("t") or []
-        cols = [v.get(k) or [] for k in "ohlcv"]
-        if s != "ok" or any(len(c) != len(ts) for c in cols):
-            raise SatsioError(f"satsio: bad klines response (s={s!r}, {len(ts)} times)")
-        return [
-            Kline(_EPOCH + timedelta(seconds=t), *(decode(Decimal, c[i]) for c in cols)) for i, t in enumerate(ts)
-        ]
+        if limit > 0:
+            q["limit"] = str(limit)
+        return decode(list[Kline], self._do("GET", "/klines", q).get("data"))
 
     # ---- account (read) ----
 
-    def balances(self) -> list[Balance]:
-        """Every asset the account holds in either wallet."""
-        return decode(list[Balance], self._do("GET", "/account/balances", signed=True).get("data"))
+    def balances(self, account_type: str | None = None) -> list[Balance]:
+        """Every asset the account holds in either wallet. With account_type
+        FUNDING or SPOT, only that wallet is read, and the other one is None
+        in each Balance."""
+        q = {"account_type": account_type} if account_type else None
+        return decode(list[Balance], self._do("GET", "/account/balances", q, signed=True).get("data"))
 
     def balance(self, asset: str) -> Balance:
-        """One asset's balance, e.g. "BTC". An asset the account does not
-        hold raises an APIError; balances() lists every asset it holds."""
+        """One asset's balance, e.g. "BTC". An unknown asset raises a 404
+        APIError."""
         if not asset:
             raise ValueError("satsio: asset is required, e.g. BTC")
-        return decode(Balance, self._do("GET", "/account/balances/" + _seg(asset), signed=True).get("data"))
+        return decode(Balance, self._do("GET", "/account/balances/" + _seg(asset), signed=True))
 
     def fees(self, symbol: str | None = None) -> list[FeeRate]:
         """The caller's fee rates for symbol, or for every market."""
@@ -240,8 +236,8 @@ class Client:
         return decode(Order, self._do("POST", "/orders", body=body, signed=True))
 
     def cancel_order(self, symbol: str, order_id: int) -> Order:
-        """Cancel one order. The engine finds orders by market and ID, so
-        symbol is required."""
+        """Cancel one order; returns it with status CANCELED. The engine finds
+        orders by market and ID, so symbol is required."""
         q = {"symbol": _need_symbol(symbol)}
         return decode(Order, self._do("DELETE", f"/orders/{_need_id(order_id)}", q, signed=True))
 
@@ -256,9 +252,8 @@ class Client:
         return int(self._do("DELETE", "/orders/all", signed=True).get("orders_cancelled", 0))
 
     def order(self, symbol: str, order_id: int) -> Order:
-        """One order by ID. An open order is always found. A closed one may
-        raise a 404 APIError: to look up filled and cancelled orders, use
-        order_history()."""
+        """One order by ID, open or closed. An ID that is not one of the
+        caller's orders raises an APIError with CODE_ORDER_NOT_FOUND."""
         q = {"symbol": _need_symbol(symbol)}
         return decode(Order, self._do("GET", f"/orders/{_need_id(order_id)}", q, signed=True))
 
@@ -268,14 +263,18 @@ class Client:
         symbol: str | None = None,
         side: str | None = None,
         type: str | None = None,
+        status: str | None = None,
         start: Time | None = None,
         end: Time | None = None,
         page: int = 0,
         limit: int = 0,
     ) -> Page[Order]:
-        """Open orders. start alone means the 24 h after it. limit is 1 to 100;
-        0 means the server default."""
-        q = _query(page, limit, symbol=symbol, side=side, type=type, start=_unix(start), end=_unix(end))
+        """Open orders. status may be STATUS_NEW or STATUS_PARTIALLY_FILLED;
+        None means both. start and end are each optional. limit is 1 to 100;
+        0 means 50."""
+        q = _query(
+            page, limit, symbol=symbol, side=side, type=type, status=status, start=_rfc3339(start), end=_rfc3339(end)
+        )
         return self._page(Order, "/orders/open", q)
 
     def order_history(
@@ -291,9 +290,10 @@ class Client:
         limit: int = 0,
     ) -> Page[Order]:
         """The caller's orders, open and closed, newest first. Set status to
-        narrow it, e.g. STATUS_FILLED or STATUS_CANCELED."""
+        narrow it: "open", "closed", or one status such as STATUS_FILLED.
+        start and end are each optional. limit is 1 to 100; 0 means 50."""
         q = _query(
-            page, limit, symbol=symbol, side=side, type=type, status=status, start=_unix(start), end=_unix(end)
+            page, limit, symbol=symbol, side=side, type=type, status=status, start=_rfc3339(start), end=_rfc3339(end)
         )
         return self._page(Order, "/orders/history", q)
 
@@ -308,9 +308,8 @@ class Client:
         page: int = 0,
         limit: int = 0,
     ) -> Page[Trade]:
-        """The caller's fills. start alone means the 24 h after it. limit is 1
-        to 100; 0 means 100."""
-        # This route takes RFC 3339 times, not Unix seconds.
+        """The caller's fills. start and end are each optional. limit is 1 to
+        100; 0 means 50."""
         q = _query(
             page, limit, symbol=symbol, side=side, order_id=order_id, start=_rfc3339(start), end=_rfc3339(end)
         )
@@ -318,11 +317,13 @@ class Client:
 
     # ---- wallet ----
 
-    def deposit_address(self, network: str) -> DepositAddress:
-        """The caller's deposit address on a network."""
-        if not network:
-            raise ValueError("satsio: network is required")
-        return decode(DepositAddress, self._do("GET", "/deposit/address/" + _seg(network), signed=True))
+    def deposit_address(self, asset: str, network: str) -> DepositAddress:
+        """The caller's address for deposits of asset (a ticker, e.g. USDT) on
+        a network. If memo is not None, a deposit must carry it."""
+        if not asset or not network:
+            raise ValueError("satsio: asset and network are required")
+        q = {"asset": asset, "network": network}
+        return decode(DepositAddress, self._do("GET", "/deposit/address", q, signed=True))
 
     def deposit_history(
         self,
@@ -334,7 +335,8 @@ class Client:
         page: int = 0,
         limit: int = 0,
     ) -> Page[Deposit]:
-        """Deposits, newest first. limit is 1 to 100; 0 means 10."""
+        """Deposits, newest first. status is PENDING or CONFIRMED. limit is 1
+        to 100; 0 means 50."""
         q = _query(page, limit, asset=asset, status=status, start=_rfc3339(start), end=_rfc3339(end))
         return self._page(Deposit, "/deposit/history", q)
 
@@ -349,18 +351,18 @@ class Client:
         page: int = 0,
         limit: int = 0,
     ) -> Page[Withdrawal]:
-        """Withdrawals, newest first. limit is 1 to 100; 0 means 10."""
+        """Withdrawals, newest first. status is PENDING, SUCCESSFUL or FAILED.
+        limit is 1 to 100; 0 means 50."""
         q = _query(
             page, limit, asset=asset, network=network, status=status, start=_rfc3339(start), end=_rfc3339(end)
         )
         return self._page(Withdrawal, "/withdraw/history", q)
 
     def estimate_withdraw(
-        self, asset_id: str, network: str, amount: Number, to_address: str | None = None
+        self, asset: str, network: str, amount: Number, to_address: str | None = None
     ) -> WithdrawEstimate:
-        """The current fee for a withdrawal. asset_id is the asset's UUID, as in
-        Balance.asset_id."""
-        body = {"asset_id": asset_id, "network": network, "amount": _num(amount)}
+        """The current fee for a withdrawal. asset is the ticker, e.g. USDT."""
+        body = {"asset": asset, "network": network, "amount": _num(amount)}
         if to_address:
             body["to_address"] = to_address
         return decode(WithdrawEstimate, self._do("POST", "/withdraw/estimate", body=body, signed=True))
@@ -368,7 +370,7 @@ class Client:
     def withdraw(
         self,
         *,
-        asset_id: str,
+        asset: str,
         network: str,
         to_address: str,
         amount: Number,
@@ -377,22 +379,28 @@ class Client:
         memo: str | None = None,
     ) -> WithdrawResult:
         """Send funds to an address. Needs a key with the withdraw permission
-        and an IP allowlist.
+        and an IP allowlist. asset is the ticker, e.g. USDT.
 
         expected_fee is WithdrawEstimate.fee. If the fee has changed since, the
         server refuses with CODE_WITHDRAW_FEE_CHANGED and the ID is used up:
         estimate again and send with a new client_withdraw_id.
 
-        client_withdraw_id is your own ID, 1 to 64 characters. The same ID
-        within 24 hours is refused (is_duplicate_withdraw), so a resent
-        request cannot pay out twice. Reuse it only when retrying after no
-        reply (a timeout); any refusal from the server needs a new ID.
+        client_withdraw_id is your own ID, 1 to 64 characters. It is used up
+        for 24 hours once the request reaches the withdrawal service, even if
+        that service then refuses it or fails; sending it again is refused
+        (is_duplicate_withdraw). A request refused earlier (bad request,
+        amount limits, restricted account, CODE_WITHDRAW_DAILY_LIMIT,
+        CODE_WITHDRAW_LIMIT_UNAVAILABLE) leaves the ID unused.
+
+        After a timeout or a lost reply, check withdraw_history() first. If
+        you resend, use the same ID, so the server refuses a duplicate: a new
+        ID can pay out twice.
 
         memo is for networks that need one."""
         if not 1 <= len(client_withdraw_id or "") <= 64:
             raise ValueError("satsio: client_withdraw_id must be 1 to 64 characters")
         body = {
-            "asset_id": asset_id,
+            "asset": asset,
             "network": network,
             "to_address": to_address,
             "amount": _num(amount),
@@ -405,39 +413,43 @@ class Client:
 
     # ---- streams ----
 
-    def stream_orders(self, symbol: str, *, timeout: float | None = 90.0) -> Stream[Order]:
-        """Updates to the caller's orders in one market: new, filled, partly
-        filled and cancelled. Each event is an Order with created_at and
-        post_only unset; type is "" if the server did not send it. In events,
-        total is the quote amount filled so far, not the order's value as in
-        REST replies.
+    def stream_orders(
+        self, symbol: str | None = None, *, timeout: float | None = 90.0
+    ) -> Stream[StreamEvent[Order]]:
+        """The caller's open orders in one market, or in every market without
+        symbol. The first event is a snapshot of the open orders; then each
+        event is one order that was placed, filled or closed. Keep them by
+        order_id; STATUS_FILLED and STATUS_CANCELED mean the order is closed.
+        A change made while connecting can be in the snapshot and come again
+        as an update.
 
         timeout is the most seconds to wait for any data. The server sends a
         keepalive every 30 s, so a longer silence means the connection is
         dead. None waits forever."""
-        q = {"symbol": _need_symbol(symbol)}
-        return self._stream(Order, _BASE_PATH + "/stream/orders", q, "order", True, timeout)
+        q = {"symbol": symbol} if symbol else None
+        return self._stream(_event_of(Order), _BASE_PATH + "/stream/orders", q, True, timeout)
 
-    def stream_balances(self, *, timeout: float | None = 90.0) -> Stream[BalanceUpdate]:
-        """Changes to the caller's spot balances from trades, deposits and
-        withdrawals. Placing or cancelling an order sends no event, though it
-        moves funds between available and frozen: read balances() for that.
-        See stream_orders for timeout."""
-        return self._stream(BalanceUpdate, _BASE_PATH + "/stream/balances", None, "balance", True, timeout)
+    def stream_balances(self, *, timeout: float | None = 90.0) -> Stream[StreamEvent[SpotBalance]]:
+        """The caller's spot balances. The first event is a snapshot of every
+        asset; then each event is one asset whose balance changed, from a
+        trade, a transfer, or an order placed or closed (frozen funds). See
+        stream_orders for timeout."""
+        return self._stream(_event_of(SpotBalance), _BASE_PATH + "/stream/balances", None, True, timeout)
 
     def stream_depth(self, symbol: str, limit: int = 0, *, timeout: float | None = 90.0) -> Stream[OrderBook]:
         """A market's order book. Needs no API key. Every event is the whole
         top of the book, not a change: replace your copy with it. The first
         event is the book as it is when the stream opens; after that, at most
         one comes about every 100 ms while the book changes. Asks are lowest
-        first, bids highest first; sequence is not set.
+        first, bids highest first. Compare sequence only within one
+        connection: it can be lower after a reconnect.
 
         limit is the levels per side: 5, 10, 20, 50, 100 or 500. 0 means 50.
         See stream_orders for timeout."""
         q = {"symbol": _need_symbol(symbol)}
         if limit:
             q["limit"] = str(limit)
-        return self._stream(OrderBook, _BASE_PATH + "/stream/depth", q, "", False, timeout)
+        return self._stream(_whole_book, _BASE_PATH + "/stream/depth", q, False, timeout)
 
     # ---- plumbing ----
 
@@ -520,7 +532,12 @@ class Client:
         )
 
     def _stream(
-        self, tp: type[T], path: str, q: dict[str, str] | None, key: str, signed: bool, timeout: float | None
+        self,
+        parse: Callable[[str, Any], T],
+        path: str,
+        q: dict[str, str] | None,
+        signed: bool,
+        timeout: float | None,
     ) -> Stream[T]:
         if timeout is not None and not timeout > 0:
             raise ValueError(f"satsio: stream timeout must be more than 0 seconds or None, got {timeout}")
@@ -533,35 +550,37 @@ class Client:
         if resp.headers.get("Content-Type", "").startswith("text/html"):
             resp.close()
             raise _html_error("GET", path, resp)
-        return Stream(resp, tp, key)
+        return Stream(resp, parse)
 
 
 class Stream(Generic[T]):
     """Live events (Server-Sent Events). Iterate it, and close it when done:
 
         with client.stream_orders("BTC_USDT") as s:
-            for order in s:
+            for ev in s:
                 ...
 
-    Iteration stops without an error when the server ends the stream, which
-    it does within 30 s of the key being deleted or changed, and on restarts:
-    reconnect, and read the REST API for anything missed meanwhile. A broken
-    connection raises SatsioError. Read it from one thread only; close() may
-    be called from another thread to stop it.
+    Iteration stops without an error when the server ends the stream. It does
+    so when the client falls behind, within 30 s of the key being deleted or
+    losing the read permission, and on restarts. Reconnect: the first event is
+    a new snapshot that replaces the old state. A broken connection raises
+    SatsioError. Read it from one thread only; close() may be called from
+    another thread to stop it.
     """
 
-    def __init__(self, resp: Any, tp: type[T], key: str) -> None:
+    def __init__(self, resp: Any, parse: Callable[[str, Any], T]) -> None:
         self._resp = resp
-        self._tp = tp
-        self._key = key  # the event's payload field, e.g. "order"; "" if the whole message is the event
+        self._parse = parse  # (event name, parsed JSON data) to the value to yield
         self._closed = False
 
     def __iter__(self) -> Stream[T]:
         return self
 
     def __next__(self) -> T:
-        """Wait for the next event. Comments (": keepalive") and events of
-        other types are skipped."""
+        """Wait for the next event. Comments (": keepalive") and events other
+        than snapshot and update are skipped."""
+        name = ""
+        data: list[str] = []
         while True:
             try:
                 line = self._resp.readline()
@@ -575,19 +594,22 @@ class Stream(Generic[T]):
             if not line:
                 raise StopIteration
             text = line.decode("utf-8").rstrip("\r\n")
-            if not text.startswith("data: "):
-                continue  # blank line between events, or a comment
-            try:
-                msg = json.loads(text[6:], parse_float=Decimal)
-            except ValueError as e:
-                raise SatsioError(f"satsio: bad stream event: {e}") from e
-            if self._key:
-                if not isinstance(msg, dict):
-                    raise SatsioError(f"satsio: bad stream event: {text[6:]!r}")
-                if self._key not in msg:
-                    continue
-                msg = msg[self._key]
-            return decode(self._tp, msg)
+            if text:
+                key, _, value = text.partition(":")  # a comment has an empty key
+                value = value.removeprefix(" ")
+                if key == "event":
+                    name = value
+                elif key == "data":
+                    data.append(value)
+                continue
+            # A blank line ends the event.
+            if data and name in ("snapshot", "update"):
+                try:
+                    msg = json.loads("\n".join(data), parse_float=Decimal)
+                except ValueError as e:
+                    raise SatsioError(f"satsio: bad stream event: {e}") from e
+                return self._parse(name, msg)
+            name, data = "", []
 
     def close(self) -> None:
         """End the stream. Safe to call from another thread to stop a read."""
@@ -605,6 +627,24 @@ class Stream(Generic[T]):
 
     def __exit__(self, *exc: object) -> None:
         self.close()
+
+
+def _event_of(tp: type[T]) -> Callable[[str, Any], StreamEvent[T]]:
+    """Parses a snapshot, {"data": [tp, ...]}, or an update, one tp."""
+
+    def parse(name: str, msg: Any) -> StreamEvent[T]:
+        if name == "update":
+            return StreamEvent(False, [decode(tp, msg)])
+        # Checked, because an empty snapshot tells the caller to drop everything.
+        if not isinstance(msg, dict) or not isinstance(msg.get("data"), list):
+            raise SatsioError(f"satsio: bad stream snapshot: {msg!r}")
+        return StreamEvent(True, decode(list[tp], msg["data"]))  # type: ignore[valid-type]
+
+    return parse
+
+
+def _whole_book(name: str, msg: Any) -> OrderBook:
+    return decode(OrderBook, msg)
 
 
 class _Redirected(Exception):

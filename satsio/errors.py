@@ -6,14 +6,21 @@ import json
 from typing import Any
 
 # Known error_code values.
+CODE_RATE_LIMITED = 1003  # too many requests or open streams; see retry_after
+CODE_INVALID_REQUEST = 1505  # a parameter or the body is missing or not valid
+CODE_ORDER_NOT_FOUND = 2002  # no such order on this account
+CODE_ROUTE_NOT_FOUND = 2008
+CODE_MARKET_NOT_FOUND = 2212  # symbol is not a listed market
+CODE_RATE_LIMIT_UNAVAILABLE = 3106  # the rate limit can't be checked; try again later
 CODE_API_KEY_INVALID = 3201  # key missing, unknown or deleted
 CODE_SIGNATURE_INVALID = 3202
 CODE_TIMESTAMP_INVALID = 3203  # X-TIMESTAMP missing or outside the recv window
 CODE_IP_NOT_ALLOWED = 3204
 CODE_PERMISSION_DENIED = 3205
-CODE_DUPLICATE_WITHDRAW_ID = 5006  # client_withdraw_id already used
+CODE_WITHDRAW_DAILY_LIMIT = 5001
+CODE_WITHDRAW_LIMIT_UNAVAILABLE = 5002  # the daily limit can't be checked; try again
+CODE_DUPLICATE_WITHDRAW_ID = 5006  # client_withdraw_id used in the last 24 hours
 CODE_WITHDRAW_FEE_CHANGED = 6103  # expected_fee is stale; estimate again
-CODE_STREAM_SYMBOL_INVALID = 1505
 
 
 class SatsioError(Exception):
@@ -67,8 +74,7 @@ class APIError(SatsioError):
         if not isinstance(parsed, dict):
             parsed = {}
         code = parsed.get("error_code") or 0
-        # GET /klines errors look like {"s":"error","errmsg":"..."}.
-        message = parsed.get("message") or parsed.get("errmsg") or ""
+        message = parsed.get("message") or ""
         if not message and not code:
             message = body.decode("utf-8", "replace").strip()  # not our JSON, e.g. a gateway error page
         retry_after = None
@@ -85,5 +91,7 @@ def is_rate_limited(err: BaseException) -> bool:
 
 def is_duplicate_withdraw(err: BaseException) -> bool:
     """True if a withdrawal was refused because its client_withdraw_id was
-    already used, so the first one went through."""
+    used in the last 24 hours. The earlier request reached the withdrawal
+    service, but may have been refused there: withdraw_history() shows
+    whether it went through."""
     return isinstance(err, APIError) and err.code == CODE_DUPLICATE_WITHDRAW_ID

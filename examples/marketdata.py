@@ -32,7 +32,7 @@ def main() -> None:
     else:
         log.info("%s has not traded yet", t.symbol)
 
-    # Every ticker at once, keyed by symbol.
+    # Every ticker at once, sorted by symbol.
     log.info("%d tickers", len(c.tickers()))
 
     # Order book: asks lowest first, bids highest first.
